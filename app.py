@@ -112,7 +112,10 @@ with tab_run:
             msgs = validate(edited)
             for m_ in msgs:
                 (st.error if m_.startswith("❌") else st.warning)(m_)
-            if st.button("✅ 寫入對照表", type="primary", disabled=any(m_.startswith("❌") for m_ in msgs)):
+            if not who.strip():
+                st.info("👈 請先在左側輸入你的名字,才能寫入對照表(會記錄是誰確認的)")
+            if st.button("✅ 寫入對照表", type="primary",
+                         disabled=not who.strip() or any(m_.startswith("❌") for m_ in msgs)):
                 try:
                     ss.snap = store.upsert(edited.drop(columns=["營業額", "備註"]), ss.snap, who, "新料號確認")
                     st.toast(f"已寫入 {len(edited)} 個料號")
@@ -213,7 +216,7 @@ with tab_map:
             (st.error if m_.startswith("❌") else st.warning)(m_)
     b1, b2 = st.columns([1, 5])
     if b1.button("💾 儲存修改", type="primary", disabled=not len(diff)):
-        if not who:
+        if not who.strip():
             st.error("請先在左側輸入你的名字")
         elif any(x.startswith("❌") for x in validate(diff)):
             st.error("有必填欄位空白")
