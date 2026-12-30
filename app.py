@@ -1,6 +1,6 @@
 """民電業務 報價毛利分析工具(Streamlit)。
 
-流程:上傳明細 → 新料號確認 → 依料號對照表覆寫 產品群/細項/線徑/品名 → 產出
+流程:上傳每月原始檔(自動清整)或整理好的明細 → 新料號確認 → 依料號對照表覆寫 產品群/細項/線徑/品名 → 產出
 銷售平均表、線種整理、各線種細項(+ 已整理明細)Excel。
 """
 from __future__ import annotations
@@ -9,6 +9,8 @@ import pandas as pd
 import streamlit as st
 
 import engine as E
+import history as H
+import raw_clean as R
 from mapping_store import ConflictError, Store, now_tw
 
 st.set_page_config(page_title="報價毛利分析", page_icon="📊", layout="wide")
@@ -65,32 +67,106 @@ with st.sidebar:
     if st.button("🔄 重新載入對照表"):
         reload_mapping()
         st.rerun()
+    if store.gh is None and H.saved_months():
+        st.caption("已記住的月份:" + "、".join(H.saved_months()))
 
 tab_run, tab_map, tab_help = st.tabs(["① 產出報表", "② 料號對照表", "說明"])
 
 
 # ------------------------------------------------------------------ ① 產出報表
 
-@st.cache_data(show_spinner=False, max_entries=2)
-def read_upload(data: bytes, name: str):
-    import io
-    d = E.read_detail(io.BytesIO(data))
-    return d, E.frame(d)
+@st.cache_data(show_spinner=False, max_entries=14)
+def read_upload(data: bytes, name: str) -> R.Part:
+    return R.load(data, name)
 
 
-with tab_run:
-    up = st.file_uploader("上傳明細 Excel(檔名不限;會自動找含「成品料號、產品群、課別、營業額…」欄位的分頁)",
-                          type=["xlsx", "xlsm"])
-    if up:
+def show_cleaning(parts: list[R.Part]):
+    """讓使用者確認年月,並列出每個檔案刪了什麼。"""
+    raws = [p for p in parts if p.is_raw]
+    if not raws:
+        return
+    st.subheader("🧹 原始檔清整結果")
+    cols = st.columns(min(len(raws), 4))
+    for i, p in enumerate(raws):
+        p.month = cols[i % len(cols)].text_input(f"年月:{p.file_name}", value=p.month,
+                                                 key=f"ym_{i}_{p.file_name}").strip()
+        if p.date_month and p.month != p.date_month:
+            st.warning(f"「{p.file_name}」年月是 {p.month},但過帳日期大多落在 {p.date_month},請確認")
+    st.dataframe(pd.DataFrame([{"年月": p.month, "檔案": p.file_name, "工作表": sh, **s}
+                               for p in raws for sh, s in p.stats.items()]),
+                 hide_index=True, width="stretch")
+    st.caption("只留 經銷長約、經銷專案,並刪除營業額 ≤ 0;「原始」不含空白列與合計列。")
+
+
+def render_run():
+    ups = st.file_uploader("上傳 Excel(可多選):每月原始檔(例 11510報價毛利-1.xlsx)、整理好的總表,或兩者一起",
+                           type=["xlsx", "xlsm"], accept_multiple_files=True)
+    if ups:
         try:
-            with st.spinner("讀取中…(大檔約 10 秒)"):
-                d, raw = read_upload(up.getvalue(), up.name)
+            with st.spinner("讀取中…(每個檔案約 10~40 秒)"):
+                parts = [read_upload(u.getvalue(), u.name) for u in ups]
         except Exception as e:
             st.error(f"讀取失敗:{e}")
-            st.stop()
+            return
+        show_cleaning(parts)
+        errs = R.check(parts)
+        for e in errs:
+            st.error(e)
+        if errs:
+            return
+        have = sorted({m for p in parts for m in R.months_of(p)})
+        old = []                            # 要接上的已記住月份(同年度、這次沒上傳的)
+        if store.gh is None and have:
+            old = [m for m in H.saved_months(have[0].split(".")[0]) if m not in have]
+            if old and not st.checkbox(f"接上已記住的月份:{'、'.join(old)}", value=True):
+                old = []
+        have = sorted(have + old)
+        miss = R.missing_months(have)
+        if miss:
+            st.warning(f"⚠️ 這不是完整累計:目前只有 {'、'.join(have)},缺少 {'、'.join(miss)}。"
+                       "要做累計報表,請把前面月份的總表(例 報價毛利DATA_115.01~10.xlsx)和這個月的原始檔**一起上傳**。")
+        elif have:
+            st.info(f"📅 報表期間:{have[0]}" + (f" ~ {have[-1]}(共 {len(have)} 個月累計)" if len(have) > 1 else ""))
+
+        key = (tuple((u.file_id, p.month) for u, p in zip(ups, parts)), H.signature(old))
+        if ss.get("src_key") != key:        # 換檔案才重新合併,並清掉舊的產出檔
+            try:
+                d = R.combine(([H.load_part(old)] if old else []) + parts)
+                ss.src = (d, E.frame(d))
+                ss.changed = {}
+                if store.gh is None:
+                    added, ss.changed = H.remember(parts)
+                    if added:
+                        st.toast(f"已記住 {'、'.join(added)},下個月不用再上傳")
+            except Exception as e:
+                st.error(f"合併失敗:{e}")
+                return
+            ss.src_key = key
+            ss.pop("out", None)
+            ss.pop("clean_out", None)
+        d, raw = ss.src
+        if ss.get("changed"):
+            ch = "、".join(sorted(ss.changed))
+            st.warning(f"{ch} 之前已記住,但這次上傳的內容不同。這次的報表用的是**剛上傳的資料**;"
+                       "若以後也要用新的,請按下方按鈕。")
+            if st.button(f"🔁 用這次的取代已記住的 {ch}"):
+                for m_, rows_ in ss.changed.items():
+                    H.save(m_, rows_)
+                ss.changed = {}
+                st.rerun()
+
+        if any(p.is_raw for p in parts):
+            if st.button("🧾 準備清整後的總表(下個月可拿來接新資料)"):
+                with st.spinner("產出中…"):
+                    ss.clean_out = R.detail_xlsx(d)
+            if ss.get("clean_out"):
+                ms = have
+                span = ms[0] if len(ms) == 1 else f"{ms[0]}~{ms[-1][-2:] if ms[0][:3] == ms[-1][:3] else ms[-1]}"
+                st.download_button("⬇️ 下載清整後總表", ss.clean_out, file_name=f"報價毛利DATA_{span}.xlsx",
+                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
         mapping = ss.snap.df
-        st.success(f"讀到分頁「{d.sheet_name}」:{len(raw):,} 筆、{raw['成品料號'].nunique():,} 個料號")
+        st.success(f"共 {len(raw):,} 筆、{raw['成品料號'].nunique():,} 個料號")
 
         # ---- 新料號
         new = E.find_new_parts(raw, mapping)
@@ -122,7 +198,7 @@ with tab_run:
                     st.rerun()
                 except ConflictError as e:
                     st.error(str(e))
-            st.stop()
+            return      # 不用 st.stop():那會讓其他分頁也變空白
 
         # ---- 套用對照表
         df = E.apply_mapping(raw, mapping)
@@ -181,6 +257,10 @@ with tab_run:
                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
+with tab_run:
+    render_run()
+
+
 # ------------------------------------------------------------------ ② 料號對照表
 
 with tab_map:
@@ -237,7 +317,10 @@ with tab_map:
 with tab_help:
     st.markdown("""
 **怎麼用**
-1. 到「① 產出報表」上傳明細 Excel(檔名、分頁名稱都不限,例如 `115`、`116`)。
+1. 到「① 產出報表」上傳 Excel,可一次選多個:
+   - **每月原始檔**(例如 `11510報價毛利-1.xlsx`):自動取「自製」「其它」、只留經銷長約/專案、刪除營業額 ≤ 0、加上年月。
+   - **整理好的總表**:直接使用;也可以跟新月份的原始檔一起上傳,會自動接起來(月份重複會擋下)。
+   - 在本機執行時,上傳過的月份會自動記住(存在 `history/`),之後每月只要上傳當月原始檔;每年重新統計。
 2. 如果有對照表裡沒有的新料號,畫面會列出來並預填建議分類,確認後按「寫入對照表」。
 3. 設定長約折讓率(預設 10%)後按「產出 Excel」下載。
 

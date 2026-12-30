@@ -818,6 +818,7 @@ def period_title(df: pd.DataFrame, unit: str) -> str:
         d = df["過帳日期"].dropna()
         y, m1, m2 = d.min().year, d.min().month, d.max().month
         if d.max().year == y:
-            return f"{y}/{m1}~{m2}月{unit}銷售平均"
+            span = f"{m1}" if m1 == m2 else f"{m1}~{m2}"
+            return f"{y}/{span}月{unit}銷售平均"
         return f"{d.min():%Y/%m}~{d.max():%Y/%m}{unit}銷售平均"
     return f"{unit}銷售平均"
